@@ -81,13 +81,27 @@ server.on('connect', async (req, clientSocket, head) => {
 
 // ---- 诊断端点：无需认证，用于排查部署/环境变量问题 ----
 server.on('request', (req, res) => {
-  if (req.url === '/__diag' && !req.headers['x-proxy-target']) {
+  // /__auth 专门诊断认证：显示服务端收到的 auth 头与期望值的比对
+  if (req.url === '/__auth') {
+    const expected = `Bearer ${process.env.PROXY_TOKEN || ''}`;
+    const received = req.headers['proxy-authorization'] || '(none)';
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v2-xproxytarget',
+      codeVersion: 'v3-authdiag',
+      expected,
+      received,
+      match: received === expected,
+      receivedCharCodes: [...received].map(c => c.charCodeAt(0)).slice(0, 30),
+      allHeaders: Object.keys(req.headers),
+    }, null, 2));
+    return;
+  }
+  if (req.url === '/__diag') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      codeVersion: 'v3-authdiag',
       authTokenSet: !!process.env.PROXY_TOKEN,
       authTokenLength: (process.env.PROXY_TOKEN || '').length,
-      receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
       host: req.headers['host'],
     }, null, 2));
     return;
