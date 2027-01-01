@@ -45,10 +45,13 @@ let sessionCounter = 0;
 
 function makeSession(targetHost, targetPort) {
   const id = ++sessionCounter;
-  const isTls = targetPort === 443;
-  const conn = isTls
-    ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost })
-    : net.connect({ host: targetHost, port: targetPort });
+  // 关键修正：隧道必须用「纯 TCP」(net.connect) 透传浏览器的 TLS 数据流。
+  // 之前用 tls.connect 会让服务端和 Gmail 自动完成一次 TLS 握手，
+  // 导致浏览器的 ClientHello 被当成「握手后的应用数据」写到已握手的连接上，Gmail 回 400。
+  // 用 net.connect 后，浏览器的 ClientHello/ServerHello/应用数据原样透传，
+  // TLS 握手在「浏览器 <-> Gmail」之间端到端完成，服务端只做字节搬运。
+  const isTls = targetPort === 443; // 保留字段但不再用于选择连接类型
+  const conn = net.connect({ host: targetHost, port: targetPort });
 
   const session = {
     id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false,
@@ -71,7 +74,8 @@ function makeSession(targetHost, targetPort) {
     session.pendingWrites = [];
     for (const d of q) { try { conn.write(d); } catch (_) {} }
   };
-  conn.on(isTls ? 'secureConnect' : 'connect', onReady);
+  // 纯 TCP 连接只有 'connect' 事件（不再有 TLS 的 'secureConnect'）
+  conn.on('connect', onReady);
 
   conn.on('error', (e) => { session.closed = true; session.lastError = e.message || String(e); });
   conn.on('close', () => { session.closed = true; });
