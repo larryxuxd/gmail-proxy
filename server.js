@@ -206,19 +206,23 @@ const server = http.createServer((req, res) => {
   }
 
   // 抓取 tls.connect 实际发出的 ClientHello 字节: GET /__grabch?host=...&port=...
+  // 关键: 包装底层 TCP socket 的 _write, 在 TLS 加密前抓原始字节
   if (req.url.startsWith('/__grabch')) {
     const u = new URL(req.url, 'http://x');
     const host = u.searchParams.get('host') || 'mail.google.com';
     const port = parseInt(u.searchParams.get('port') || '443', 10);
     try {
-      const conn = tls.connect({ host, port, servername: host, timeout: 12000 });
-      // 在secureConnect前, 拦截发出的字节
+      // 先建立一个普通 net 连接, 手动包装, 再用 tls.connect 包裹它
+      const tcp = net.connect({ host, port });
       let captured = Buffer.alloc(0);
-      const origWrite = conn.write.bind(conn);
-      conn.write = function (chunk, ...args) {
+      const origWrite = tcp._write ? tcp._write.bind(tcp) : null;
+      // 包装 socket.write (TLS 握手数据经此发出)
+      const sockWrite = tcp.write.bind(tcp);
+      tcp.write = function (chunk, ...args) {
         if (captured.length === 0 && Buffer.isBuffer(chunk)) captured = Buffer.concat([captured, chunk]);
-        return origWrite(chunk, ...args);
+        return sockWrite(chunk, ...args);
       };
+      const conn = tls.connect({ socket: tcp, servername: host, timeout: 12000 });
       conn.on('secureConnect', () => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
