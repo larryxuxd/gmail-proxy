@@ -122,9 +122,10 @@ const server = http.createServer((req, res) => {
       const sessionId = body.readUInt16BE(1);
 
       if (flag === 0x10) {
-        // 建立隧道帧: [0x10][2字节id][1字节端口][域名]
-        const port = body[3];
-        const host = body.subarray(4).toString('utf8');
+        // 建立隧道帧: [0x10][2字节id][2字节端口][域名]
+        // 端口必须用2字节(1字节只能表示0-255, 443/9999都会溢出被截断)
+        const port = body.readUInt16BE(3);
+        const host = body.subarray(5).toString('utf8');
         const session = makeSession(host, port);
         const out = Buffer.alloc(4);
         out[0] = 0x20;
