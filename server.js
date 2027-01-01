@@ -50,15 +50,42 @@ function makeSession(targetHost, targetPort) {
     ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost })
     : net.connect({ host: targetHost, port: targetPort });
 
-  const session = { id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false, targetHost, targetPort, lastError: null };
+  const session = {
+    id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false,
+    targetHost, targetPort, lastError: null,
+    // 关键：tls.connect/net.connect 是异步建连的。建连完成前调用 socket.write()
+    // 的数据会进入 TLS socket 的内部写缓冲，握手完成后可能不被冲刷（导致数据被"吞"）。
+    // 因此必须等 secureConnect/connect 事件后再放行写入。
+    ready: false,
+    pendingWrites: [],
+  };
   sessions.set(id, session);
 
   conn.on('data', (d) => { session.buffer = Buffer.concat([session.buffer, d]); });
-  conn.on(isTls ? 'secureConnect' : 'connect', () => { session.opened = true; });
+
+  const onReady = () => {
+    session.opened = true;
+    session.ready = true;
+    // 冲刷建连完成前排队的写入
+    const q = session.pendingWrites;
+    session.pendingWrites = [];
+    for (const d of q) { try { conn.write(d); } catch (_) {} }
+  };
+  conn.on(isTls ? 'secureConnect' : 'connect', onReady);
+
   conn.on('error', (e) => { session.closed = true; session.lastError = e.message || String(e); });
   conn.on('close', () => { session.closed = true; });
 
   return session;
+}
+
+// 写入目标：连接就绪则直接写，否则排队等就绪后冲刷
+function writeTarget(session, data) {
+  if (session.ready) {
+    session.socket.write(data);
+  } else {
+    session.pendingWrites.push(data);
+  }
 }
 
 // 从会话缓冲区取最多 maxBytes 字节
@@ -193,7 +220,7 @@ const server = http.createServer((req, res) => {
           const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
           send(out); return;
         }
-        session.socket.write(body.subarray(3));
+        writeTarget(session, body.subarray(3));
         const data = drain(session, 65536);
         const out = Buffer.concat([
           Buffer.from([0x22, (data.length >> 8) & 0xff, data.length & 0xff]),
