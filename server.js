@@ -168,6 +168,46 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 自动握手后再写数据: GET /__autohs_write?host=...&port=...&data=...
+  // 先让 tls.connect 自动握手, 握手完成后再 write 数据, 验证组合是否可行
+  if (req.url.startsWith('/__autohs_write')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const data = Buffer.from(u.searchParams.get('data') || 'GET / HTTP/1.1\r\nHost: ' + host + '\r\nConnection: close\r\n\r\n', 'utf8');
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      const session = makeSession(host, port);
+      // 等自动握手完成
+      const waitReady = setInterval(() => {
+        if (session.ready) {
+          clearInterval(waitReady);
+          // 握手完成, 现在写数据
+          writeTarget(session, data);
+          // 等回应
+          const waitData = setInterval(() => {
+            if (session.buffer.length > 0) {
+              clearInterval(waitData);
+              const b = session.buffer;
+              finish({ ok: true, phase: 'read-after-autohs', ms: Date.now() - start, wroteLen: data.length, rxLen: b.length, rxHexHead: b.subarray(0, 48).toString('hex'), rxAscii: b.subarray(0, 48).toString('latin1').replace(/[^\x20-\x7e]/g, '.') });
+              session.socket.destroy(); sessions.delete(session.id);
+            }
+          }, 100);
+          setTimeout(() => { if (!done) { clearInterval(waitData); finish({ ok: false, phase: 'timeout-after-write', ms: Date.now() - start, rxLen: session.buffer.length }); session.socket.destroy(); sessions.delete(session.id); } }, 8000);
+        } else if (session.closed) {
+          clearInterval(waitReady);
+          finish({ ok: false, phase: 'closed-before-ready', error: session.lastError, ms: Date.now() - start });
+        }
+      }, 50);
+      setTimeout(() => { if (!done) { clearInterval(waitReady); finish({ ok: false, phase: 'timeout-waiting-ready', ms: Date.now() - start }); session.socket.destroy(); sessions.delete(session.id); } }, 10000);
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // 隧道自动握手测试: GET /__autohs?host=...&port=...
   // 建一个隧道会话但完全不写数据, 纯靠 tls.connect 自动握手, 看能否 opened
   if (req.url.startsWith('/__autohs')) {
