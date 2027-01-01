@@ -106,6 +106,15 @@ const server = http.createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
+      // 关键：显式设置 Content-Length 并禁用 chunked，否则 Node 会用 chunked
+      // 传输编码破坏二进制帧（帧前会被加上 chunk 长度头）。
+      const send = (buf) => {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': buf.length,
+        });
+        res.end(buf);
+      };
       if (body.length < 1) {
         res.writeHead(400); res.end('empty tunnel frame'); return;
       }
@@ -117,13 +126,11 @@ const server = http.createServer((req, res) => {
         const port = body[3];
         const host = body.subarray(4).toString('utf8');
         const session = makeSession(host, port);
-        // 返回 sessionId
         const out = Buffer.alloc(4);
-        out[0] = 0x20; // 状态: 隧道已建立
+        out[0] = 0x20;
         out.writeUInt16BE(session.id, 1);
         out[3] = 0;
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-        res.end(out);
+        send(out);
         return;
       }
 
@@ -132,17 +139,15 @@ const server = http.createServer((req, res) => {
         const session = sessions.get(sessionId);
         if (!session || session.closed) {
           const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
-          res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out); return;
+          send(out); return;
         }
         session.socket.write(body.subarray(3));
-        // 尽量带回一点目标数据（非阻塞尝试）
         const data = drain(session, 65536);
         const out = Buffer.concat([
           Buffer.from([0x22, (data.length >> 8) & 0xff, data.length & 0xff]),
           data,
         ]);
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-        res.end(out);
+        send(out);
         return;
       }
 
@@ -151,7 +156,7 @@ const server = http.createServer((req, res) => {
         const session = sessions.get(sessionId);
         if (session) { session.socket.end(); session.closed = true; sessions.delete(sessionId); }
         const out = Buffer.alloc(4); out[0] = 0x23; out.writeUInt16BE(sessionId, 1); out[3] = 0;
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out);
+        send(out);
         return;
       }
 
@@ -160,15 +165,14 @@ const server = http.createServer((req, res) => {
         const session = sessions.get(sessionId);
         if (!session) {
           const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
-          res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out); return;
+          send(out); return;
         }
         const data = drain(session, 65536);
         const out = Buffer.concat([
           Buffer.from([session.closed ? 0x24 : 0x25, (data.length >> 8) & 0xff, data.length & 0xff]),
           data,
         ]);
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-        res.end(out);
+        send(out);
         return;
       }
 
