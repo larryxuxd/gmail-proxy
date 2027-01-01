@@ -168,6 +168,47 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 写后读回显诊断: GET /__echotarget?host=...&port=...&tls=1&data=...
+  // 连接目标 -> 写入 data -> 等待读回显 -> 返回读到的字节
+  if (req.url.startsWith('/__echotarget')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const useTls = u.searchParams.get('tls') !== '0';
+    const data = Buffer.from(u.searchParams.get('data') || 'PING', 'utf8');
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      const conn = useTls
+        ? tls.connect({ host, port, servername: host, timeout: 12000 })
+        : net.connect({ host, port, timeout: 12000 });
+      let rx = Buffer.alloc(0);
+      let wrote = false;
+      const onReady = () => {
+        conn.write(data);
+        wrote = true;
+      };
+      conn.on(useTls ? 'secureConnect' : 'connect', onReady);
+      conn.on('data', (d) => {
+        rx = Buffer.concat([rx, d]);
+        // 读到第一块数据就返回
+        finish({
+          ok: true, ms: Date.now() - start, wrote,
+          echoedBytes: rx.length,
+          echoHexHead: rx.subarray(0, 32).toString('hex'),
+          note: 'target responded after write',
+        });
+        conn.destroy();
+      });
+      conn.on('timeout', () => { finish({ ok: false, error: 'timeout', ms: Date.now() - start, wrote }); conn.destroy(); });
+      conn.on('error', (e) => { finish({ ok: false, error: e.message || String(e), ms: Date.now() - start, wrote }); conn.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // Body 回显诊断: POST /__echo  返回收到的 body 的 hex/长度/flag
   if (req.url === '/__echo' && req.method === 'POST') {
     const chunks = [];
