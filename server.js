@@ -168,6 +168,43 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 最小复现: 完全模拟 makeSession 的写法(异步建连+secureConnect后写入), 对照 https.get
+  // GET /__minrepro?host=...&port=...&tls=1&data=...
+  if (req.url.startsWith('/__minrepro')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'example.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const useTls = u.searchParams.get('tls') !== '0';
+    const data = Buffer.from(u.searchParams.get('data') || 'GET / HTTP/1.1\r\nHost: ' + host + '\r\nConnection: close\r\n\r\n', 'utf8');
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      // 完全照 makeSession 的写法: 先建连, 立即挂 data, secureConnect 后写入
+      const conn = useTls
+        ? tls.connect({ host, port, servername: host })
+        : net.connect({ host, port });
+      let rx = Buffer.alloc(0);
+      let wrote = false;
+      conn.on('data', (d) => {
+        rx = Buffer.concat([rx, d]);
+        finish({ ok: true, phase: 'read', ms: Date.now() - start, rxLen: rx.length, wrote, hexHead: rx.subarray(0, 48).toString('hex'), asciiHead: rx.subarray(0, 48).toString('latin1').replace(/[^\x20-\x7e]/g, '.') });
+        conn.destroy();
+      });
+      conn.on(useTls ? 'secureConnect' : 'connect', () => {
+        conn.write(data);
+        wrote = true;
+        // 写后设超时
+        setTimeout(() => { if (!done) { finish({ ok: false, phase: 'timeout-after-write', ms: Date.now() - start, wrote, rxLen: rx.length }); conn.destroy(); } }, 8000);
+      });
+      conn.on('timeout', () => { finish({ ok: false, phase: 'timeout', ms: Date.now() - start, wrote }); conn.destroy(); });
+      conn.on('error', (e) => { finish({ ok: false, phase: 'error', error: e.message || String(e), ms: Date.now() - start, wrote }); conn.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // 真实 HTTPS GET 测试: GET /__httpsget?url=https://example.com/
   // 用 Node 的 https.get 发完整请求, 验证 Render 能否取回页面
   if (req.url.startsWith('/__httpsget')) {
