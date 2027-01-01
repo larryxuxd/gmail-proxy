@@ -594,7 +594,8 @@ const server = http.createServer((req, res) => {
           send(out); return;
         }
         writeTarget(session, body.subarray(3));
-        const data = drain(session, 65536);
+        // 帧长度字段只有 2 字节(最大 65535), drain 上限必须 <= 65535, 否则长度溢出导致数据错位
+        const data = drain(session, 65535);
         const out = Buffer.concat([
           Buffer.from([0x22, (data.length >> 8) & 0xff, data.length & 0xff]),
           data,
@@ -619,7 +620,8 @@ const server = http.createServer((req, res) => {
           const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
           send(out); return;
         }
-        const data = drain(session, 65536);
+        // 帧长度字段只有 2 字节(最大 65535), drain 上限必须 <= 65535
+        const data = drain(session, 65535);
         const out = Buffer.concat([
           Buffer.from([session.closed ? 0x24 : 0x25, (data.length >> 8) & 0xff, data.length & 0xff]),
           data,
