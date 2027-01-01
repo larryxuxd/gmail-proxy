@@ -168,6 +168,37 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 抓取 tls.connect 实际发出的 ClientHello 字节: GET /__grabch?host=...&port=...
+  if (req.url.startsWith('/__grabch')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    try {
+      const conn = tls.connect({ host, port, servername: host, timeout: 12000 });
+      // 在secureConnect前, 拦截发出的字节
+      let captured = Buffer.alloc(0);
+      const origWrite = conn.write.bind(conn);
+      conn.write = function (chunk, ...args) {
+        if (captured.length === 0 && Buffer.isBuffer(chunk)) captured = Buffer.concat([captured, chunk]);
+        return origWrite(chunk, ...args);
+      };
+      conn.on('secureConnect', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          clientHelloLen: captured.length,
+          clientHelloHexHead: captured.subarray(0, 32).toString('hex'),
+          clientHelloB64: captured.toString('base64'),
+        }, null, 2));
+        conn.destroy();
+      });
+      conn.on('timeout', () => { res.writeHead(500); res.end('timeout'); conn.destroy(); });
+      conn.on('error', (e) => { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); conn.destroy(); });
+    } catch (e) {
+      res.writeHead(500); res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
   // 完整 TLS 握手测试: GET /__fulltls?host=...&port=...
   // 用 tls.connect 做完整握手(不手动写数据), 验证 Render->目标 的 TLS 是否正常
   if (req.url.startsWith('/__fulltls')) {
