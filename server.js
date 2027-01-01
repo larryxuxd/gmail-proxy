@@ -17,12 +17,16 @@ const tls = require('tls');
 
 const PORT = process.env.PORT || 10000;
 
-// 可选：简单访问令牌。客户端需在 Proxy-Authorization 里带上 "Bearer <token>"。
-// 不设则不校验（ anyone 知道 URL 都能用，建议设置）。
+// 可选：简单访问令牌。
+// 注意：Render/Cloudflare 会丢弃标准的 Proxy-Authorization 头，
+// 因此令牌通过自定义头 X-Proxy-Token 传递（自定义头不会被过滤）。
 const AUTH_TOKEN = process.env.PROXY_TOKEN || '';
 
 function checkAuth(req) {
   if (!AUTH_TOKEN) return true;
+  // 优先用 X-Proxy-Token，兼容旧的 Proxy-Authorization: Bearer <token>
+  const custom = req.headers['x-proxy-token'];
+  if (custom) return custom === AUTH_TOKEN;
   const h = req.headers['proxy-authorization'] || '';
   return h === `Bearer ${AUTH_TOKEN}`;
 }
