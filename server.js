@@ -188,7 +188,11 @@ const server = http.createServer((req, res) => {
       let wrote = false;
       conn.on('data', (d) => {
         rx = Buffer.concat([rx, d]);
-        finish({ ok: true, phase: 'read', ms: Date.now() - start, rxLen: rx.length, wrote, hexHead: rx.subarray(0, 48).toString('hex'), asciiHead: rx.subarray(0, 48).toString('latin1').replace(/[^\x20-\x7e]/g, '.') });
+        finish({ ok: true, phase: 'read', ms: Date.now() - start, rxLen: rx.length, wrote,
+          // 回显服务端实际收到的 data(发给目标的), 验证是否完整
+          sentDataLen: data.length,
+          sentDataHexHead: data.subarray(0, 16).toString('hex'),
+          hexHead: rx.subarray(0, 48).toString('hex'), asciiHead: rx.subarray(0, 48).toString('latin1').replace(/[^\x20-\x7e]/g, '.') });
         conn.destroy();
       });
       conn.on(useTls ? 'secureConnect' : 'connect', () => {
