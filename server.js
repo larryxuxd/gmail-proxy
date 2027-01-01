@@ -168,6 +168,48 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 深度窥探单个会话内部状态: GET /__peek?id=N
+  if (req.url.startsWith('/__peek')) {
+    const u = new URL(req.url, 'http://x');
+    const sid = parseInt(u.searchParams.get('id') || '0', 10);
+    const s = sessions.get(sid);
+    if (!s) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'session not found' }));
+      return;
+    }
+    const sockState = s.socket._handle ? 'has-handle' : 'no-handle';
+    let tlsState = null;
+    if (s.socket instanceof require('tls').TLSSocket) {
+      tlsState = {
+        authorized: s.socket.authorized,
+        authorizationError: s.socket.authorizationError ? String(s.socket.authorizationError) : null,
+        encrypted: s.socket.encrypted,
+        connecting: s.socket.connecting,
+        // 内部写缓冲长度（字节）
+        writeBufferLen: s.socket._writeReq ? 'pending' : 'idle',
+      };
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: s.id,
+      host: s.targetHost,
+      port: s.targetPort,
+      ready: s.ready,
+      opened: s.opened,
+      closed: s.closed,
+      lastError: s.lastError,
+      pendingWrites: s.pendingWrites.length,
+      pendingWritesBytes: s.pendingWrites.reduce((a, b) => a + b.length, 0),
+      bufferLen: s.buffer.length,
+      sockState,
+      tlsState,
+      socketWritable: s.socket.writable,
+      socketDestroyed: s.socket.destroyed,
+    }, null, 2));
+    return;
+  }
+
   if (!checkAuth(req)) {
     res.writeHead(407, { 'Proxy-Authenticate': 'Bearer' });
     res.end('Proxy authentication required');
