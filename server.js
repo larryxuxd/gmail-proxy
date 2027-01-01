@@ -168,6 +168,36 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 隧道自动握手测试: GET /__autohs?host=...&port=...
+  // 建一个隧道会话但完全不写数据, 纯靠 tls.connect 自动握手, 看能否 opened
+  if (req.url.startsWith('/__autohs')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const session = makeSession(host, port);
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    const check = setInterval(() => {
+      if (session.opened) {
+        clearInterval(check);
+        finish({ ok: true, note: 'auto handshake succeeded (no data written)', ms: Date.now() - start, protocol: session.socket.getProtocol && session.socket.getProtocol(), bufferLen: session.buffer.length });
+        session.socket.destroy(); sessions.delete(session.id);
+      } else if (session.closed) {
+        clearInterval(check);
+        finish({ ok: false, note: 'session closed before handshake', ms: Date.now() - start, error: session.lastError });
+      }
+    }, 100);
+    setTimeout(() => {
+      if (!done) {
+        clearInterval(check);
+        finish({ ok: false, note: 'timeout waiting for auto handshake', ms: Date.now() - start, opened: session.opened, closed: session.closed, error: session.lastError, bufferLen: session.buffer.length });
+        session.socket.destroy(); sessions.delete(session.id);
+      }
+    }, 10000);
+    return;
+  }
+
   // POST 版 minrepro: body = 要写入目标的二进制数据, query 指定 host/port/tls
   // 彻底排除 URL 编码干扰, 验证 POST body 路径
   if (req.url.startsWith('/__minrepro_post') && req.method === 'POST') {
