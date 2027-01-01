@@ -50,12 +50,12 @@ function makeSession(targetHost, targetPort) {
     ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost })
     : net.connect({ host: targetHost, port: targetPort });
 
-  const session = { id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false };
+  const session = { id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false, targetHost, targetPort, lastError: null };
   sessions.set(id, session);
 
   conn.on('data', (d) => { session.buffer = Buffer.concat([session.buffer, d]); });
   conn.on(isTls ? 'secureConnect' : 'connect', () => { session.opened = true; });
-  conn.on('error', () => { session.closed = true; });
+  conn.on('error', (e) => { session.closed = true; session.lastError = e.message || String(e); });
   conn.on('close', () => { session.closed = true; });
 
   return session;
@@ -70,15 +70,34 @@ function drain(session, maxBytes) {
 }
 
 // ---- 诊断端点 ----
-server_diag();
-function server_diag() {}
+// 从 Render 内部主动探测目标连通性（TCP 连接 + 可选 TLS 握手）
+function probeTarget(targetHost, targetPort, useTls) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; resolve(obj); } };
+    try {
+      const conn = useTls
+        ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost, timeout: 12000 })
+        : net.connect({ host: targetHost, port: targetPort, timeout: 12000 });
+      conn.once(useTls ? 'secureConnect' : 'connect', () => {
+        finish({ ok: true, ms: Date.now() - start });
+        conn.destroy();
+      });
+      conn.once('timeout', () => { finish({ ok: false, error: 'timeout', ms: Date.now() - start }); conn.destroy(); });
+      conn.once('error', (e) => { finish({ ok: false, error: e.message || String(e), ms: Date.now() - start }); conn.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+  });
+}
 
 const server = http.createServer((req, res) => {
   // 诊断端点（无需认证）
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v4-tunnel',
+      codeVersion: 'v5-diag',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
@@ -87,6 +106,38 @@ const server = http.createServer((req, res) => {
       method: req.method,
       url: req.url,
     }, null, 2));
+    return;
+  }
+
+  // 出网连通性诊断: GET /__probe?host=mail.google.com&port=443&tls=1
+  if (req.url.startsWith('/__probe')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const useTls = u.searchParams.get('tls') !== '0';
+    probeTarget(host, port, useTls).then((r) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ host, port, tls: useTls, ...r }, null, 2));
+    });
+    return;
+  }
+
+  // 隧道会话状态诊断: GET /__sessions
+  if (req.url.startsWith('/__sessions')) {
+    const out = [];
+    for (const [id, s] of sessions) {
+      out.push({
+        id: s.id,
+        host: s.targetHost,
+        port: s.targetPort,
+        opened: s.opened,
+        closed: s.closed,
+        bufferLen: s.buffer.length,
+        error: s.lastError || null,
+      });
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(out, null, 2));
     return;
   }
 
