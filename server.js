@@ -79,8 +79,20 @@ server.on('connect', async (req, clientSocket, head) => {
   }
 });
 
-// ---- 模式 2：普通 HTTP 代理（绝对 URI）----
+// ---- 诊断端点：无需认证，用于排查部署/环境变量问题 ----
 server.on('request', (req, res) => {
+  if (req.url === '/__diag' && !req.headers['x-proxy-target']) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      codeVersion: 'v2-xproxytarget',
+      authTokenSet: !!process.env.PROXY_TOKEN,
+      authTokenLength: (process.env.PROXY_TOKEN || '').length,
+      receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
+      host: req.headers['host'],
+    }, null, 2));
+    return;
+  }
+
   if (!checkAuth(req)) {
     res.writeHead(407, { 'Proxy-Authenticate': 'Bearer' });
     res.end('Proxy authentication required');
