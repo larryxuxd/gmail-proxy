@@ -168,6 +168,43 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // POST 版 minrepro: body = 要写入目标的二进制数据, query 指定 host/port/tls
+  // 彻底排除 URL 编码干扰, 验证 POST body 路径
+  if (req.url.startsWith('/__minrepro_post') && req.method === 'POST') {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const useTls = u.searchParams.get('tls') !== '0';
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const data = Buffer.concat(chunks);
+      const start = Date.now();
+      let done = false;
+      const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+      try {
+        const conn = useTls
+          ? tls.connect({ host, port, servername: host })
+          : net.connect({ host, port });
+        let rx = Buffer.alloc(0);
+        conn.on('data', (d) => {
+          rx = Buffer.concat([rx, d]);
+          finish({ ok: true, phase: 'read', ms: Date.now() - start, sentLen: data.length, sentHexHead: data.subarray(0, 16).toString('hex'), rxLen: rx.length, rxHexHead: rx.subarray(0, 48).toString('hex'), rxAscii: rx.subarray(0, 48).toString('latin1').replace(/[^\x20-\x7e]/g, '.') });
+          conn.destroy();
+        });
+        conn.on(useTls ? 'secureConnect' : 'connect', () => {
+          conn.write(data);
+          setTimeout(() => { if (!done) { finish({ ok: false, phase: 'timeout-after-write', ms: Date.now() - start, sentLen: data.length, rxLen: rx.length }); conn.destroy(); } }, 8000);
+        });
+        conn.on('timeout', () => { finish({ ok: false, phase: 'timeout', ms: Date.now() - start }); conn.destroy(); });
+        conn.on('error', (e) => { finish({ ok: false, phase: 'error', error: e.message || String(e), ms: Date.now() - start }); conn.destroy(); });
+      } catch (e) {
+        finish({ ok: false, error: e.message || String(e) });
+      }
+    });
+    return;
+  }
+
   // 抓取 tls.connect 实际发出的 ClientHello 字节: GET /__grabch?host=...&port=...
   if (req.url.startsWith('/__grabch')) {
     const u = new URL(req.url, 'http://x');
