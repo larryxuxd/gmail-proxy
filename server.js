@@ -87,25 +87,46 @@ server.on('request', (req, res) => {
     return;
   }
 
-  let target;
-  try {
-    target = new URL(req.url);
-  } catch (_) {
-    res.writeHead(400);
-    res.end('Bad request URI');
-    return;
+  // 解析目标：优先用 X-Proxy-Target 头（本机客户端会把真实目标域名放这里，
+  // 因为 Render 前面的 Cloudflare 按 Host 路由，Host 必须是 Render 域名才能通过）。
+  // 否则回退到绝对 URI 解析。
+  let targetHost, targetPort, targetPath, isTls;
+  const proxyTarget = req.headers['x-proxy-target'];
+  if (proxyTarget) {
+    // X-Proxy-Target 形如 "mail.google.com" 或 "mail.google.com:443"
+    const [h, p] = proxyTarget.split(':');
+    targetHost = h;
+    targetPort = p ? parseInt(p, 10) : 443;
+    isTls = targetPort === 443;
+    targetPath = req.url; // 本机客户端已发相对路径
+  } else {
+    let target;
+    try {
+      target = new URL(req.url);
+    } catch (_) {
+      res.writeHead(400);
+      res.end('Bad request URI');
+      return;
+    }
+    targetHost = target.hostname;
+    isTls = target.protocol === 'https:';
+    targetPort = target.port || (isTls ? 443 : 80);
+    targetPath = target.pathname + target.search;
   }
 
-  const isTls = target.protocol === 'https:';
-  const port = target.port || (isTls ? 443 : 80);
   const options = {
-    host: target.hostname,
-    port,
+    host: targetHost,
+    port: targetPort,
     method: req.method,
-    path: target.pathname + target.search,
+    path: targetPath,
     headers: { ...req.headers },
   };
+  // 给目标的 Host 头还原为真实目标域名
+  options.headers['host'] = targetPort === 443 || targetPort === 80
+    ? targetHost
+    : `${targetHost}:${targetPort}`;
   delete options.headers['proxy-connection'];
+  delete options.headers['x-proxy-target'];
 
   const client = isTls
     ? tls.connect(options)
