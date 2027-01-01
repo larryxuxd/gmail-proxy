@@ -168,6 +168,29 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 完整 TLS 握手测试: GET /__fulltls?host=...&port=...
+  // 用 tls.connect 做完整握手(不手动写数据), 验证 Render->目标 的 TLS 是否正常
+  if (req.url.startsWith('/__fulltls')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      const conn = tls.connect({ host, port, servername: host, timeout: 12000 });
+      conn.on('secureConnect', () => {
+        finish({ ok: true, ms: Date.now() - start, authorized: conn.authorized, protocol: conn.getProtocol(), cipher: conn.getCipher() && conn.getCipher().name });
+        conn.destroy();
+      });
+      conn.on('timeout', () => { finish({ ok: false, error: 'timeout', ms: Date.now() - start }); conn.destroy(); });
+      conn.on('error', (e) => { finish({ ok: false, error: e.message || String(e), code: e.code, ms: Date.now() - start }); conn.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // 最小复现: 完全模拟 makeSession 的写法(异步建连+secureConnect后写入), 对照 https.get
   // GET /__minrepro?host=...&port=...&tls=1&data=...
   if (req.url.startsWith('/__minrepro')) {
