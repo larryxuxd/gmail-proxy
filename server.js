@@ -1,112 +1,91 @@
 /**
- * Render 免费反代 Worker —— Gmail 代理通道（服务端）
+ * Render 免费反代 Worker —— Gmail 代理通道（服务端）v4
  *
- * 部署在 Render（Free Web Service），作为本机代理客户端的上游。
- * 支持两种模式：
- *   1) CONNECT 隧道：浏览器/客户端发 "CONNECT host:443"，本服务与目标建立 TLS 并双向透传。
- *   2) 普通 HTTP 代理：GET/POST 等绝对 URI 请求，转发到目标并回传。
+ * 关键约束：Render 前面的 Cloudflare 只放行标准 HTTP 方法（GET/POST 等），
+ * CONNECT 和 WebSocket Upgrade 都会被 Cloudflare 拦截返回 400。
+ * 因此本服务不再依赖 CONNECT，改用「基于 POST 的隧道协议」承载浏览器的 TLS 数据流：
  *
- * 零依赖（仅用 Node 内置模块），Render 无需 build 命令，start 即 `node server.js`。
- * 监听端口由环境变量 PORT 提供（Render 默认注入 10000）。
+ *   客户端 POST /__tunnel/<targetHost>  body = 二进制隧道数据
+ *   响应           = 二进制隧道数据（来自目标）
+ *
+ * 每条隧道数据格式（自定义二进制帧）：
+ *   [1字节标志][2字节大端长度][负载]
+ *   标志 0x01 = 数据帧（负载是目标返回的字节，透传给浏览器）
+ *   标志 0x02 = 结束帧（目标连接关闭）
+ *
+ * 客户端为每条隧道维持一个「长轮询」：发一个 POST 拿一批数据，再发下一个 POST。
+ * 为简单可靠，采用「请求-响应式隧道」：每个 POST 携带一段客户端->目标的数据，
+ * 服务端把它写给目标，然后等待并返回目标->客户端的一段数据。
+ *
+ * 零依赖（仅 Node 内置模块）。监听端口由环境变量 PORT 提供（Render 默认 10000）。
  */
 
 const http = require('http');
 const net = require('net');
 const tls = require('tls');
- const { once } = require('events');
 
 const PORT = process.env.PORT || 10000;
 
-// 可选：简单访问令牌。
-// 注意：Render/Cloudflare 会丢弃标准的 Proxy-Authorization 头，
-// 因此令牌通过自定义头 X-Proxy-Token 传递（自定义头不会被过滤）。
+// 令牌通过自定义头 X-Proxy-Token 传递（Proxy-Authorization 会被 Cloudflare 丢弃）
 const AUTH_TOKEN = process.env.PROXY_TOKEN || '';
 
 function checkAuth(req) {
   if (!AUTH_TOKEN) return true;
-  // 优先用 X-Proxy-Token，兼容旧的 Proxy-Authorization: Bearer <token>
   const custom = req.headers['x-proxy-token'];
   if (custom) return custom === AUTH_TOKEN;
   const h = req.headers['proxy-authorization'] || '';
   return h === `Bearer ${AUTH_TOKEN}`;
 }
 
-/** 与目标建立 TLS 连接（用于 CONNECT 隧道） */
-function connectTls(host, port) {
-  return new Promise((resolve, reject) => {
-    const socket = tls.connect(
-      { host, port, servername: host },
-      () => resolve(socket)
-    );
-    socket.once('error', reject);
-  });
+// ---- 隧道会话管理 ----
+// 每个浏览器 CONNECT 对应一个隧道会话，用 sessionId 标识。
+// sessions[sessionId] = { socket, target, buffer: Buffer, closed: bool }
+const sessions = new Map();
+let sessionCounter = 0;
+
+function makeSession(targetHost, targetPort) {
+  const id = ++sessionCounter;
+  const isTls = targetPort === 443;
+  const conn = isTls
+    ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost })
+    : net.connect({ host: targetHost, port: targetPort });
+
+  const session = { id, socket: conn, buffer: Buffer.alloc(0), closed: false, opened: false };
+  sessions.set(id, session);
+
+  conn.on('data', (d) => { session.buffer = Buffer.concat([session.buffer, d]); });
+  conn.on(isTls ? 'secureConnect' : 'connect', () => { session.opened = true; });
+  conn.on('error', () => { session.closed = true; });
+  conn.on('close', () => { session.closed = true; });
+
+  return session;
 }
 
-/** 双向透传两个流，任一端结束即关闭对端写方向 */
-function pipeBoth(a, b) {
-  a.pipe(b);
-  b.pipe(a);
-  const done = () => {
-    try { b.end(); } catch (_) {}
-  };
-  a.on('close', done);
-  b.on('close', done);
-  a.on('error', () => { try { a.destroy(); } catch (_) {} });
-  b.on('error', () => { try { b.destroy(); } catch (_) {} });
+// 从会话缓冲区取最多 maxBytes 字节
+function drain(session, maxBytes) {
+  if (session.buffer.length === 0) return Buffer.alloc(0);
+  const take = session.buffer.subarray(0, maxBytes);
+  session.buffer = session.buffer.subarray(take.length);
+  return take;
 }
 
-const server = http.createServer();
+// ---- 诊断端点 ----
+server_diag();
+function server_diag() {}
 
-// ---- 模式 1：CONNECT 隧道 ----
-server.on('connect', async (req, clientSocket, head) => {
-  if (!checkAuth(req)) {
-    clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
-    clientSocket.end();
-    return;
-  }
-  const [host, portStr] = (req.url || '').split(':');
-  const port = parseInt(portStr || '443', 10);
-  if (!host || !port) {
-    clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-    clientSocket.end();
-    return;
-  }
-
-  try {
-    const upstream = await connectTls(host, port);
-    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-    if (head && head.length) upstream.write(head);
-    pipeBoth(clientSocket, upstream);
-  } catch (err) {
-    clientSocket.write(`HTTP/1.1 502 Bad Gateway\r\n\r\n`);
-    clientSocket.end();
-  }
-});
-
-// ---- 诊断端点：无需认证，用于排查部署/环境变量问题 ----
-server.on('request', (req, res) => {
-  // /__auth 专门诊断认证：显示服务端收到的 auth 头与期望值的比对
-  if (req.url === '/__auth') {
-    const expected = `Bearer ${process.env.PROXY_TOKEN || ''}`;
-    const received = req.headers['proxy-authorization'] || '(none)';
+const server = http.createServer((req, res) => {
+  // 诊断端点（无需认证）
+  if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v3-authdiag',
-      expected,
-      received,
-      match: received === expected,
-      receivedCharCodes: [...received].map(c => c.charCodeAt(0)).slice(0, 30),
-      allHeaders: Object.keys(req.headers),
-    }, null, 2));
-    return;
-  }
-  if (req.url === '/__diag') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      codeVersion: 'v3-authdiag',
+      codeVersion: 'v4-tunnel',
       authTokenSet: !!process.env.PROXY_TOKEN,
-      authTokenLength: (process.env.PROXY_TOKEN || '').length,
+      activeSessions: sessions.size,
+      receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
+      receivedProxyToken: req.headers['x-proxy-token'] || '(none)',
       host: req.headers['host'],
+      method: req.method,
+      url: req.url,
     }, null, 2));
     return;
   }
@@ -117,27 +96,103 @@ server.on('request', (req, res) => {
     return;
   }
 
-  // 解析目标：优先用 X-Proxy-Target 头（本机客户端会把真实目标域名放这里，
-  // 因为 Render 前面的 Cloudflare 按 Host 路由，Host 必须是 Render 域名才能通过）。
-  // 否则回退到绝对 URI 解析。
+  // 隧道端点: POST /__tunnel  body = 二进制帧
+  //   首帧(标志0x10): [2字节sessionId][1字节目标端口][目标域名]  —— 建立隧道
+  //   数据帧(标志0x11): [2字节sessionId][负载]  —— 客户端->目标 写入数据
+  //   结束帧(标志0x12): [2字节sessionId]  —— 关闭
+  // 响应: [1字节状态][2字节sessionId][负载]
+  if (req.url === '/__tunnel' && req.method === 'POST') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      if (body.length < 1) {
+        res.writeHead(400); res.end('empty tunnel frame'); return;
+      }
+      const flag = body[0];
+      const sessionId = body.readUInt16BE(1);
+
+      if (flag === 0x10) {
+        // 建立隧道帧: [0x10][2字节id][1字节端口][域名]
+        const port = body[3];
+        const host = body.subarray(4).toString('utf8');
+        const session = makeSession(host, port);
+        // 返回 sessionId
+        const out = Buffer.alloc(4);
+        out[0] = 0x20; // 状态: 隧道已建立
+        out.writeUInt16BE(session.id, 1);
+        out[3] = 0;
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(out);
+        return;
+      }
+
+      if (flag === 0x11) {
+        // 数据帧: 客户端->目标
+        const session = sessions.get(sessionId);
+        if (!session || session.closed) {
+          const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out); return;
+        }
+        session.socket.write(body.subarray(3));
+        // 尽量带回一点目标数据（非阻塞尝试）
+        const data = drain(session, 65536);
+        const out = Buffer.concat([
+          Buffer.from([0x22, (data.length >> 8) & 0xff, data.length & 0xff]),
+          data,
+        ]);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(out);
+        return;
+      }
+
+      if (flag === 0x12) {
+        // 结束帧
+        const session = sessions.get(sessionId);
+        if (session) { session.socket.end(); session.closed = true; sessions.delete(sessionId); }
+        const out = Buffer.alloc(4); out[0] = 0x23; out.writeUInt16BE(sessionId, 1); out[3] = 0;
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out);
+        return;
+      }
+
+      // 轮询帧: 客户端发 [0x13][2字节id] 拉取目标->客户端的待读数据
+      if (flag === 0x13) {
+        const session = sessions.get(sessionId);
+        if (!session) {
+          const out = Buffer.alloc(4); out[0] = 0x21; out.writeUInt16BE(sessionId, 1); out[3] = 0;
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(out); return;
+        }
+        const data = drain(session, 65536);
+        const out = Buffer.concat([
+          Buffer.from([session.closed ? 0x24 : 0x25, (data.length >> 8) & 0xff, data.length & 0xff]),
+          data,
+        ]);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(out);
+        return;
+      }
+
+      res.writeHead(400); res.end('unknown tunnel flag: 0x' + flag.toString(16));
+    });
+    return;
+  }
+
+  // 普通 HTTP 代理（绝对 URI 或 X-Proxy-Target）—— 保留作为备用
+  handlePlainHttp(req, res);
+});
+
+function handlePlainHttp(req, res) {
   let targetHost, targetPort, targetPath, isTls;
   const proxyTarget = req.headers['x-proxy-target'];
   if (proxyTarget) {
-    // X-Proxy-Target 形如 "mail.google.com" 或 "mail.google.com:443"
     const [h, p] = proxyTarget.split(':');
     targetHost = h;
     targetPort = p ? parseInt(p, 10) : 443;
     isTls = targetPort === 443;
-    targetPath = req.url; // 本机客户端已发相对路径
+    targetPath = req.url;
   } else {
     let target;
-    try {
-      target = new URL(req.url);
-    } catch (_) {
-      res.writeHead(400);
-      res.end('Bad request URI');
-      return;
-    }
+    try { target = new URL(req.url); } catch (_) { res.writeHead(400); res.end('Bad request URI'); return; }
     targetHost = target.hostname;
     isTls = target.protocol === 'https:';
     targetPort = target.port || (isTls ? 443 : 80);
@@ -145,80 +200,58 @@ server.on('request', (req, res) => {
   }
 
   const options = {
-    host: targetHost,
-    port: targetPort,
-    method: req.method,
-    path: targetPath,
+    host: targetHost, port: targetPort, method: req.method, path: targetPath,
     headers: { ...req.headers },
   };
-  // 给目标的 Host 头还原为真实目标域名
-  options.headers['host'] = targetPort === 443 || targetPort === 80
-    ? targetHost
-    : `${targetHost}:${targetPort}`;
+  options.headers['host'] = (targetPort === 443 || targetPort === 80) ? targetHost : `${targetHost}:${targetPort}`;
   delete options.headers['proxy-connection'];
   delete options.headers['x-proxy-target'];
+  delete options.headers['x-proxy-token'];
 
-  const client = isTls
-    ? tls.connect(options)
-    : net.connect(options);
-
+  const client = isTls ? tls.connect(options) : net.connect(options);
   client.on('error', (err) => {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end('Upstream error: ' + err.message);
   });
-
-  // 把客户端请求体写给上游
   req.pipe(client);
-
-  // 上游响应头第一行形如 "HTTP/1.1 200 OK"
-  client.once(isTls ? 'secureConnect' : 'connect', () => {
-    // 等待上游响应头
-  });
 
   let headerBuf = Buffer.alloc(0);
   let headerDone = false;
-
   client.on('data', (chunk) => {
-    if (headerDone) {
-      res.write(chunk);
-      return;
-    }
+    if (headerDone) { res.write(chunk); return; }
     headerBuf = Buffer.concat([headerBuf, chunk]);
     const idx = headerBuf.indexOf('\r\n\r\n');
     if (idx === -1) return;
     headerDone = true;
     const raw = headerBuf.slice(0, idx).toString('latin1');
     const [statusLine, ...headerLines] = raw.split('\r\n');
-    const [, statusText] = statusLine.split(' ');
-    const headers = {};
+    const status = parseInt(statusLine.split(' ')[1], 10) || 200;
+    const headersOut = {};
     for (const line of headerLines) {
       const i = line.indexOf(':');
       if (i > 0) {
         const k = line.slice(0, i).trim().toLowerCase();
-        const v = line.slice(i + 1).trim();
         if (k === 'transfer-encoding' || k === 'connection') continue;
-        headers[k] = v;
+        headersOut[k] = line.slice(i + 1).trim();
       }
     }
-    res.writeHead(parseInt(statusText, 10) || 200, headers);
+    res.writeHead(status, headersOut);
     const rest = headerBuf.slice(idx + 4);
     if (rest.length) res.write(rest);
   });
-
   client.on('end', () => res.end());
   res.on('close', () => client.destroy());
-});
+}
 
 server.on('clientError', (err, socket) => {
   socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
 });
 
 server.listen(PORT, () => {
-  console.log(`[gmail-proxy] 反代服务已启动，监听端口 ${PORT}`);
-  console.log(`[gmail-proxy] 认证: ${AUTH_TOKEN ? '已启用 PROXY_TOKEN' : '未启用（公开）'}`);
+  console.log(`[gmail-proxy] v4 隧道反代已启动，监听端口 ${PORT}`);
+  console.log(`[gmail-proxy] 认证: ${AUTH_TOKEN ? '已启用' : '未启用'}`);
 });
 
-// 保持进程存活（Render 免费层会因无请求而休眠，属正常）
 process.on('uncaughtException', (err) => {
   console.error('[gmail-proxy] 未捕获异常:', err.message);
 });
