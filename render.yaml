@@ -1,0 +1,14 @@
+# Render Blueprint：一键声明反代 Worker 服务
+# 在 Render 控制台 "New +" -> "Blueprint" 关联本仓库即可自动创建。
+services:
+  - type: web
+    name: gmail-proxy
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: "node server.js"
+    envVars:
+      - key: PROXY_TOKEN
+        sync: false   # 部署时手动填写一个随机令牌，留空则不校验
+      - key: NODE_VERSION
+        value: "22"

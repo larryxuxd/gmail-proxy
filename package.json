@@ -1,0 +1,12 @@
+{
+  "name": "gmail-proxy-worker",
+  "version": "1.0.0",
+  "description": "Render 免费反代 Worker，为本机提供访问 Gmail 的代理通道",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
