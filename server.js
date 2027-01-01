@@ -168,6 +168,24 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Body 回显诊断: POST /__echo  返回收到的 body 的 hex/长度/flag
+  if (req.url === '/__echo' && req.method === 'POST') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 0 });
+      res.end(JSON.stringify({
+        receivedBytes: body.length,
+        firstByteFlag: body.length ? '0x' + body[0].toString(16) : '(empty)',
+        hexHead: body.subarray(0, 32).toString('hex'),
+        contentLengthHeader: req.headers['content-length'] || '(none)',
+        transferEncoding: req.headers['transfer-encoding'] || '(none)',
+      }, null, 2));
+    });
+    return;
+  }
+
   // 深度窥探单个会话内部状态: GET /__peek?id=N
   if (req.url.startsWith('/__peek')) {
     const u = new URL(req.url, 'http://x');
