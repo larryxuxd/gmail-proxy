@@ -174,14 +174,15 @@ const server = http.createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 0 });
-      res.end(JSON.stringify({
+      const out = Buffer.from(JSON.stringify({
         receivedBytes: body.length,
         firstByteFlag: body.length ? '0x' + body[0].toString(16) : '(empty)',
         hexHead: body.subarray(0, 32).toString('hex'),
         contentLengthHeader: req.headers['content-length'] || '(none)',
         transferEncoding: req.headers['transfer-encoding'] || '(none)',
       }, null, 2));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': out.length });
+      res.end(out);
     });
     return;
   }
