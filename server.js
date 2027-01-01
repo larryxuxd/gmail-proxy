@@ -168,6 +168,30 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 真实 HTTPS GET 测试: GET /__httpsget?url=https://example.com/
+  // 用 Node 的 https.get 发完整请求, 验证 Render 能否取回页面
+  if (req.url.startsWith('/__httpsget')) {
+    const u = new URL(req.url, 'http://x');
+    const target = u.searchParams.get('url') || 'https://example.com/';
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      const tu = new URL(target);
+      const mod = tu.protocol === 'https:' ? require('https') : require('http');
+      const r = mod.get(target, { timeout: 12000, headers: { 'User-Agent': 'render-probe/1.0' } }, (resp) => {
+        let body = Buffer.alloc(0);
+        resp.on('data', (c) => { body = Buffer.concat([body, c]); if (body.length > 200000) { finish({ ok: true, status: resp.statusCode, ms: Date.now() - start, bodyLen: body.length, head: body.subarray(0, 200).toString('utf8') }); r.destroy(); } });
+        resp.on('end', () => { finish({ ok: true, status: resp.statusCode, ms: Date.now() - start, bodyLen: body.length, head: body.subarray(0, 200).toString('utf8') }); });
+      });
+      r.on('timeout', () => { finish({ ok: false, error: 'timeout', ms: Date.now() - start }); r.destroy(); });
+      r.on('error', (e) => { finish({ ok: false, error: e.message || String(e), ms: Date.now() - start }); r.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // 握手后只读不写: GET /__readonly?host=...&port=...&tls=1
   // 连接目标, 握手完成后不发数据, 只等目标主动推送(如 TLS session ticket / HTTP2 SETTINGS)
   if (req.url.startsWith('/__readonly')) {
