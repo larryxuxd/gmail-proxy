@@ -168,6 +168,43 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 握手后只读不写: GET /__readonly?host=...&port=...&tls=1
+  // 连接目标, 握手完成后不发数据, 只等目标主动推送(如 TLS session ticket / HTTP2 SETTINGS)
+  if (req.url.startsWith('/__readonly')) {
+    const u = new URL(req.url, 'http://x');
+    const host = u.searchParams.get('host') || 'mail.google.com';
+    const port = parseInt(u.searchParams.get('port') || '443', 10);
+    const useTls = u.searchParams.get('tls') !== '0';
+    const start = Date.now();
+    let done = false;
+    const finish = (obj) => { if (!done) { done = true; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); } };
+    try {
+      const conn = useTls
+        ? tls.connect({ host, port, servername: host, timeout: 12000 })
+        : net.connect({ host, port, timeout: 12000 });
+      let rx = Buffer.alloc(0);
+      let gotData = false;
+      conn.on(useTls ? 'secureConnect' : 'connect', () => {
+        // 握手完成, 设一个短超时等目标主动推数据
+        setTimeout(() => {
+          if (!gotData) finish({ ok: true, note: 'no unsolicited data within 3s', ms: Date.now() - start, rxLen: 0 });
+          conn.destroy();
+        }, 3000);
+      });
+      conn.on('data', (d) => {
+        gotData = true;
+        rx = Buffer.concat([rx, d]);
+        finish({ ok: true, note: 'unsolicited data received', ms: Date.now() - start, rxLen: rx.length, hexHead: rx.subarray(0, 32).toString('hex') });
+        conn.destroy();
+      });
+      conn.on('timeout', () => { finish({ ok: false, error: 'timeout', ms: Date.now() - start }); conn.destroy(); });
+      conn.on('error', (e) => { finish({ ok: false, error: e.message || String(e), ms: Date.now() - start }); conn.destroy(); });
+    } catch (e) {
+      finish({ ok: false, error: e.message || String(e) });
+    }
+    return;
+  }
+
   // 写后读回显诊断: GET /__echotarget?host=...&port=...&tls=1&data=...
   // 连接目标 -> 写入 data -> 等待读回显 -> 返回读到的字节
   if (req.url.startsWith('/__echotarget')) {
