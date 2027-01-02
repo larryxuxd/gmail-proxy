@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v5-diag',
+      codeVersion: 'v6-nodrain11',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
