@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v6-nodrain11',
+      codeVersion: 'v7-plainhttp',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
@@ -643,8 +643,9 @@ function handlePlainHttp(req, res) {
   if (proxyTarget) {
     const [h, p] = proxyTarget.split(':');
     targetHost = h;
-    targetPort = p ? parseInt(p, 10) : 443;
-    isTls = targetPort === 443;
+    const explicitTls = req.headers['x-proxy-tls'] === '1';
+    targetPort = p ? parseInt(p, 10) : (explicitTls ? 443 : 80);
+    isTls = explicitTls || targetPort === 443;
     targetPath = req.url;
   } else {
     let target;
@@ -663,12 +664,21 @@ function handlePlainHttp(req, res) {
   delete options.headers['proxy-connection'];
   delete options.headers['x-proxy-target'];
   delete options.headers['x-proxy-token'];
+  delete options.headers['x-proxy-tls'];
 
-  const client = isTls ? tls.connect(options) : net.connect(options);
+  // 注意：net.connect/tls.connect 的 options.path 会被解释为 Unix socket 路径，
+  // 绝不能把 HTTP 请求路径传进去（否则报 connect EACCES /）。
+  const socketOpts = { host: targetHost, port: targetPort };
+  if (isTls) socketOpts.servername = targetHost;
+  const client = isTls ? tls.connect(socketOpts) : net.connect(socketOpts);
   client.on('error', (err) => {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end('Upstream error: ' + err.message);
   });
+  // 显式写出请求行与头，再把请求体管道过去
+  let reqHead = `${req.method} ${targetPath} HTTP/1.1\r\n`;
+  for (const [k, v] of Object.entries(options.headers)) reqHead += `${k}: ${v}\r\n`;
+  client.write(reqHead + '\r\n');
   req.pipe(client);
 
   let headerBuf = Buffer.alloc(0);
