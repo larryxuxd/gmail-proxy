@@ -123,12 +123,16 @@ function probeTarget(targetHost, targetPort, useTls) {
   });
 }
 
+// 隧道 POST 按 sessionId 分队列：0x13 可短时挂起等数据，同一隧道内 POST 按顺序响应，
+// 不同隧道之间互不阻塞
+const tunnelQueues = new Map();
+
 const server = http.createServer((req, res) => {
   // 诊断端点（无需认证）
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v7b-plainhttp',
+      codeVersion: 'v8-fastpoll',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
@@ -557,18 +561,26 @@ const server = http.createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      // 关键：显式设置 Content-Length 并禁用 chunked，否则 Node 会用 chunked
-      // 传输编码破坏二进制帧（帧前会被加上 chunk 长度头）。
-      const send = (buf) => {
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': buf.length,
-        });
-        res.end(buf);
-      };
-      if (body.length < 1) {
-        res.writeHead(400); res.end('empty tunnel frame'); return;
-      }
+      const queueKey = body.length >= 3 ? body.readUInt16BE(1) : -1;
+      const prev = tunnelQueues.get(queueKey) || Promise.resolve();
+      const cur = prev.then(() => new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        // 关键：显式设置 Content-Length 并禁用 chunked，否则 Node 会用 chunked
+        // 传输编码破坏二进制帧（帧前会被加上 chunk 长度头）。
+        const send = (buf) => {
+          try {
+            res.writeHead(200, {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': buf.length,
+            });
+            res.end(buf);
+          } catch (_) {}
+          done();
+        };
+        if (body.length < 1) {
+          res.writeHead(400); res.end('empty tunnel frame'); done(); return;
+        }
       const flag = body[0];
       const sessionId = body.readUInt16BE(1);
 
@@ -620,15 +632,44 @@ const server = http.createServer((req, res) => {
         }
         // 帧长度字段只有 2 字节(最大 65535), drain 上限必须 <= 65535
         const data = drain(session, 65535);
-        const out = Buffer.concat([
-          Buffer.from([session.closed ? 0x24 : 0x25, (data.length >> 8) & 0xff, data.length & 0xff]),
-          data,
-        ]);
-        send(out);
+        if (data.length || session.closed) {
+          const out = Buffer.concat([
+            Buffer.from([session.closed ? 0x24 : 0x25, (data.length >> 8) & 0xff, data.length & 0xff]),
+            data,
+          ]);
+          send(out);
+          return;
+        }
+        // 空缓冲时挂起本次 POST 最长 250ms，等目标吐出数据后一次性带回，
+        // 避免每个小 TLS 分片都白耗一个 ~1s 的跨境 POST RTT。
+        // 后续 POST 由 tunnelChain 排队，保证响应顺序与客户端 SerialQueue 一致。
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          session.socket.removeListener('data', onData);
+          session.socket.removeListener('close', onClose);
+          const d = drain(session, 65535);
+          send(Buffer.concat([
+            Buffer.from([session.closed ? 0x24 : 0x25, (d.length >> 8) & 0xff, d.length & 0xff]),
+            d,
+          ]));
+        };
+        const onData = () => finish();
+        const onClose = () => finish();
+        const timer = setTimeout(finish, 250);
+        session.socket.on('data', onData);
+        session.socket.on('close', onClose);
         return;
       }
 
       res.writeHead(400); res.end('unknown tunnel flag: 0x' + flag.toString(16));
+      done();
+      return;
+      })).catch(() => {});
+      tunnelQueues.set(queueKey, cur);
+      cur.then(() => { if (tunnelQueues.get(queueKey) === cur) tunnelQueues.delete(queueKey); });
     });
     return;
   }
