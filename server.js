@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v7-plainhttp',
+      codeVersion: 'v7b-plainhttp',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
@@ -683,8 +683,40 @@ function handlePlainHttp(req, res) {
 
   let headerBuf = Buffer.alloc(0);
   let headerDone = false;
+  let chunked = null; // 目标响应为 chunked 时，需先解码再交给 Render 重新分帧
+  function feedBody(data) {
+    if (!data.length) return;
+    if (!chunked) { res.write(data); return; }
+    chunked.buf = Buffer.concat([chunked.buf, data]);
+    while (!chunked.done) {
+      if (chunked.remain > 0) {
+        const take = Math.min(chunked.remain, chunked.buf.length);
+        if (take > 0) {
+          res.write(chunked.buf.subarray(0, take));
+          chunked.buf = chunked.buf.subarray(take);
+          chunked.remain -= take;
+        }
+        if (chunked.remain > 0) return;
+        if (chunked.buf.length < 2) return; // 等 chunk 尾部 CRLF
+        chunked.buf = chunked.buf.subarray(2);
+        continue;
+      }
+      const nl = chunked.buf.indexOf('\r\n');
+      if (nl === -1) return;
+      const sizeLine = chunked.buf.subarray(0, nl).toString('latin1').split(';')[0].trim();
+      const size = parseInt(sizeLine, 16);
+      if (Number.isNaN(size)) { chunked.done = true; res.end(); return; }
+      chunked.buf = chunked.buf.subarray(nl + 2);
+      if (size === 0) {
+        chunked.done = true;
+        res.end();
+        return;
+      }
+      chunked.remain = size;
+    }
+  }
   client.on('data', (chunk) => {
-    if (headerDone) { res.write(chunk); return; }
+    if (headerDone) { feedBody(chunk); return; }
     headerBuf = Buffer.concat([headerBuf, chunk]);
     const idx = headerBuf.indexOf('\r\n\r\n');
     if (idx === -1) return;
@@ -693,19 +725,24 @@ function handlePlainHttp(req, res) {
     const [statusLine, ...headerLines] = raw.split('\r\n');
     const status = parseInt(statusLine.split(' ')[1], 10) || 200;
     const headersOut = {};
+    let isChunked = false;
     for (const line of headerLines) {
       const i = line.indexOf(':');
       if (i > 0) {
         const k = line.slice(0, i).trim().toLowerCase();
-        if (k === 'transfer-encoding' || k === 'connection') continue;
-        headersOut[k] = line.slice(i + 1).trim();
+        const v = line.slice(i + 1).trim();
+        if (k === 'transfer-encoding' || k === 'connection') {
+          if (k === 'transfer-encoding' && /chunked/i.test(v)) isChunked = true;
+          continue;
+        }
+        headersOut[k] = v;
       }
     }
+    if (isChunked) chunked = { buf: Buffer.alloc(0), remain: 0, done: false };
     res.writeHead(status, headersOut);
-    const rest = headerBuf.slice(idx + 4);
-    if (rest.length) res.write(rest);
+    feedBody(headerBuf.slice(idx + 4));
   });
-  client.on('end', () => res.end());
+  client.on('end', () => { if (!chunked || !chunked.done) res.end(); });
   res.on('close', () => client.destroy());
 }
 
