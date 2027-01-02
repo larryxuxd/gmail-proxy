@@ -132,7 +132,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/__diag' || req.url === '/__auth') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      codeVersion: 'v8-fastpoll',
+      codeVersion: 'v9-gather',
       authTokenSet: !!process.env.PROXY_TOKEN,
       activeSessions: sessions.size,
       receivedProxyAuth: req.headers['proxy-authorization'] || '(none)',
@@ -640,14 +640,16 @@ const server = http.createServer((req, res) => {
           send(out);
           return;
         }
-        // 空缓冲时挂起本次 POST 最长 250ms，等目标吐出数据后一次性带回，
-        // 避免每个小 TLS 分片都白耗一个 ~1s 的跨境 POST RTT。
-        // 后续 POST 由 tunnelChain 排队，保证响应顺序与客户端 SerialQueue 一致。
+        // 空缓冲时挂起本次 POST，等目标吐出数据后再攒 120ms（或攒够 48KB 立即返回），
+        // 让单次 POST 带回接近上限的数据，避免每个 16KB TLS 分片白耗一个 ~0.7s 的跨境 RTT。
+        // 同一隧道后续 POST 由 tunnelQueues 排队，响应顺序与客户端 SerialQueue 一致。
         let done = false;
+        let gather = null;
         const finish = () => {
           if (done) return;
           done = true;
-          clearTimeout(timer);
+          clearTimeout(maxTimer);
+          if (gather) clearTimeout(gather);
           session.socket.removeListener('data', onData);
           session.socket.removeListener('close', onClose);
           const d = drain(session, 65535);
@@ -656,9 +658,12 @@ const server = http.createServer((req, res) => {
             d,
           ]));
         };
-        const onData = () => finish();
+        const onData = () => {
+          if (session.closed || session.buffer.length >= 48000) { finish(); return; }
+          if (!gather) gather = setTimeout(finish, 120);
+        };
         const onClose = () => finish();
-        const timer = setTimeout(finish, 250);
+        const maxTimer = setTimeout(finish, 800);
         session.socket.on('data', onData);
         session.socket.on('close', onClose);
         return;
