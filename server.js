@@ -595,12 +595,10 @@ const server = http.createServer((req, res) => {
         }
         writeTarget(session, body.subarray(3));
         // 帧长度字段只有 2 字节(最大 65535), drain 上限必须 <= 65535, 否则长度溢出导致数据错位
-        const data = drain(session, 65535);
-        const out = Buffer.concat([
-          Buffer.from([0x22, (data.length >> 8) & 0xff, data.length & 0xff]),
-          data,
-        ]);
-        send(out);
+        // 注意：0x11 的响应通常不带数据（客户端随后会用 0x13 拉取），
+        // 这里 drain 会偷走本应属于后续 0x13 轮询的数据，导致字节流错位。
+        // 因此 0x11 不再 drain，只写不读。
+        send(Buffer.from([0x22, 0x00, 0x00]));
         return;
       }
 
