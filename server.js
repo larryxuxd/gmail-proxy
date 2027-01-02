@@ -679,7 +679,7 @@ function handlePlainHttp(req, res) {
   let reqHead = `${req.method} ${targetPath} HTTP/1.1\r\n`;
   for (const [k, v] of Object.entries(options.headers)) reqHead += `${k}: ${v}\r\n`;
   client.write(reqHead + '\r\n');
-  req.pipe(client);
+  req.pipe(client, { end: false });
 
   let headerBuf = Buffer.alloc(0);
   let headerDone = false;
